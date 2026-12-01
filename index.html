@@ -234,6 +234,9 @@ function demoStore() {
     async saveClase(f, d) { K()[f] = d; save(s); },
     async deleteClase(f) { delete K()[f]; save(s); },
     async clases(n = 60) { return Object.values(K()).sort((a, b) => b.fecha.localeCompare(a.fecha)).slice(0, n).map(clone); },
+    async users() { return Object.entries(s.users).map(([u, d]) => ({ usuario: u, nombre: d.nombre, rol: d.rol, nivel: d.nivel || null })).sort(byName); },
+    async saveUser(u, clave, isNew) { if (isNew && s.users[u.usuario]) throw { code: "exists" }; const prev = s.users[u.usuario] || {}; s.users[u.usuario] = { ...prev, nombre: u.nombre, rol: u.rol, ...(u.rol === "maestro" ? { nivel: u.nivel } : {}), clave: clave || prev.clave }; save(s); },
+    async deleteUser(u) { delete s.users[u]; save(s); },
     watch(cb) { const h = (e) => { if (e.key === KEY) { s = load() || s; cb(); } }; addEventListener("storage", h); return () => removeEventListener("storage", h); },
   };
 }
@@ -292,6 +295,18 @@ async function firebaseStore(cfg) {
     async saveClase(f, data) { await F.setDoc(D(col("clases"), f), data); },
     async deleteClase(f) { await F.deleteDoc(D(col("clases"), f)); await log("clase_borrada", me ? me.usuario : "", "Nivel " + state.nivel + " " + f); },
     async clases(n = 60) { const sn = await F.getDocs(F.query(F.collection(db, col("clases")), F.orderBy("fecha", "desc"), F.limit(n))); return sn.docs.map((d) => cleanClase(d.data())).filter(Boolean); },
+    async users() { const sn = await F.getDocs(F.collection(db, "usuarios")); return sn.docs.map((d) => { const { hash, ...r } = d.data(); return { usuario: d.id, ...r }; }).sort(byName); },
+    async saveUser(u, clave, isNew) {
+      if (isNew) { const ex = await F.getDoc(D("usuarios", u.usuario)); if (ex.exists()) throw { code: "exists" }; }
+      const body = { nombre: u.nombre, rol: u.rol };
+      if (u.rol === "maestro") body.nivel = u.nivel;
+      if (isNew) body.celula = "";
+      if (clave) body.hash = await hashOf(u.usuario, clave);
+      await F.setDoc(D("usuarios", u.usuario), body, { merge: true });
+      await log(isNew ? "usuario_creado" : clave ? "clave_cambiada" : "usuario_editado", me ? me.usuario : "", u.usuario);
+      if (clave && me && u.usuario === me.usuario) { me = await this.login(u.usuario, clave); }
+    },
+    async deleteUser(u) { await F.deleteDoc(D("usuarios", u)); await log("usuario_borrado", me ? me.usuario : "", u); },
     watch(cb) { let first = true; return F.onSnapshot(F.collection(db, col("clases")), () => { if (first) { first = false; return; } cb(); }, () => {}); },
   };
 }
@@ -309,6 +324,7 @@ const savebar = { el: $("#savebar"), info: $("#savebar-info"), btn: $("#savebar-
 function errMsg(e) {
   const c = String(e?.code || "");
   if (c === "bad-login") return "Usuario o clave incorrectos.";
+  if (c === "exists") return "Ya existe un usuario con ese nombre. Escoge otro.";
   if (c.includes("permission-denied")) return "Tu usuario no tiene acceso al discipulado.";
   if (c.includes("unavailable") || c.includes("network")) return "No hay conexión a internet. Inténtalo de nuevo.";
   return "Algo salió mal. Inténtalo de nuevo.";
@@ -379,9 +395,11 @@ async function render() {
     ${canPick() ? `<div class="tabs" role="tablist" aria-label="Nivel" style="grid-template-columns:1fr 1fr">${[2, 3].map((n) => `<button role="tab" type="button" data-nivel="${n}" aria-selected="${state.nivel === n}">Nivel ${n}</button>`).join("")}</div>` : ""}
     <div><h2>${NIVELES[state.nivel].titulo} <span class="live" title="Se actualiza solo">● En vivo</span></h2>
       <p class="sub">${NIVELES[state.nivel].sub}${me.rol === "pastor" && state.nivel === 2 ? ` · <span class="tag">Solo ver</span>` : ""}</p></div>
+    ${me.rol === "admin" ? `<button class="btn gold" id="users" type="button">Usuarios y claves</button>` : ""}
     <div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button role="tab" type="button" data-tab="${k}" aria-selected="${state.tab === k}">${l}</button>`).join("")}</div>
     <div id="pane"><div class="empty"><div class="spinner"></div></div></div>`;
   app.querySelectorAll("[data-nivel]").forEach((b) => (b.onclick = () => { const n = Number(b.dataset.nivel); if (n === state.nivel) return; state.nivel = n; try { localStorage.setItem("disc-nivel", String(n)); } catch {} state.fecha = lastMonday(); state.loadSaved = false; seed().then(render); }));
+  if ($("#users")) $("#users").onclick = usersView;
   app.querySelectorAll("[data-tab]").forEach((b) => (b.onclick = () => { state.tab = b.dataset.tab; if (b.dataset.tab === "asistencia") { state.fecha = lastMonday(); state.loadSaved = false; } render(); }));
   try {
     if (state.tab === "asistencia") await (viewOnly() ? paneVer() : paneAsistencia());
@@ -390,6 +408,84 @@ async function render() {
   } catch (e) { $("#pane").innerHTML = `<div class="empty"><strong>No se pudo cargar</strong>${esc(errMsg(e))}</div>`; }
   let t;
   unwatch = store.watch(() => { clearTimeout(t); t = setTimeout(() => { if (state.tab === "historial") { render(); toast("Se guardó una clase nueva"); } }, 700); });
+}
+
+/* ---------- usuarios y claves (solo el administrador) */
+const ROL_NOMBRE = { admin: "Administrador", pastor: "Pastor", maestro: "Maestro de discipulado", lider: "Líder de célula", director_alab: "Director de alabanza", voz: "Alabanza (voz)" };
+const ROLES_DISC = ["maestro", "pastor", "admin"];
+const rolTxt = (u) => (ROL_NOMBRE[u.rol] || u.rol || "Sin acceso") + (u.rol === "maestro" && u.nivel ? " · Nivel " + u.nivel : "");
+async function usersView() {
+  stopWatch(); savebar.hide();
+  app.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+  let users;
+  try { users = await store.users(); } catch (e) { app.innerHTML = `<div class="empty"><strong>No se pudo cargar</strong>${esc(errMsg(e))}</div>`; return; }
+  app.innerHTML = `<div><button class="btn small" id="back" type="button">‹ Discipulado</button>
+      <h2 style="margin-top:10px">Usuarios y claves</h2>
+      <p class="sub">Crea el usuario y la clave de cada maestro del discipulado. Son los mismos usuarios de la página de células.</p></div>
+    <button class="btn gold" id="adduser" type="button">+ Nuevo usuario</button>
+    <div class="list" id="ulist"></div>`;
+  $("#back").onclick = render;
+  $("#adduser").onclick = () => userForm(null);
+  users.forEach((u) => {
+    const it = document.createElement("div"); it.className = "item";
+    it.innerHTML = `<div class="grow"><b>${esc(u.nombre || u.usuario)}</b><small>Usuario: <b>${esc(u.usuario)}</b> · ${esc(rolTxt(u))}</small></div><button class="btn small" type="button">Editar</button>`;
+    it.querySelector("button").onclick = () => userForm(u);
+    $("#ulist").appendChild(it);
+  });
+}
+function userForm(u) {
+  const isNew = !u;
+  const roles = [...ROLES_DISC]; if (u && !roles.includes(u.rol)) roles.unshift(u.rol);
+  const scrim = document.createElement("div"); scrim.className = "sheet-scrim";
+  scrim.innerHTML = `<form class="sheet" novalidate>
+    <h2>${isNew ? "Nuevo usuario" : "Editar usuario"}</h2>
+    <div class="field"><label for="u-nombre">Nombre</label><input id="u-nombre" placeholder="Ej. Jorge Flores" value="${esc(u?.nombre)}"></div>
+    <div class="row2">
+      <div class="field"><label for="u-user">Usuario</label><input id="u-user" autocapitalize="none" spellcheck="false" placeholder="Ej. jorge" value="${esc(u?.usuario)}" ${isNew ? "" : "disabled"}></div>
+      <div class="field"><label for="u-pass">${isNew ? "Clave" : "Clave nueva (opcional)"}</label><input id="u-pass" type="text" autocomplete="off" placeholder="${isNew ? "Mínimo 8" : "Déjala vacía para no cambiarla"}"></div>
+    </div>
+    <div class="row2">
+      <div class="field"><label for="u-rol">Tipo de acceso</label><select id="u-rol">${roles.map((k) => `<option value="${esc(k)}" ${(u?.rol || "maestro") === k ? "selected" : ""}>${esc(ROL_NOMBRE[k] || k)}</option>`).join("")}</select></div>
+      <div class="field" id="u-niv-f"><label for="u-niv">Nivel que enseña</label><select id="u-niv">${[2, 3].map((n) => `<option value="${n}" ${Number(u?.nivel || 2) === n ? "selected" : ""}>Nivel ${n}</option>`).join("")}</select></div>
+    </div>
+    <p class="sub" id="u-help" style="margin:0"></p>
+    <p class="err" hidden></p>
+    <div class="actions" style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><div class="del"></div><div style="display:flex;gap:8px"><button class="btn" type="button" data-x>Cancelar</button><button class="btn primary" type="submit">Guardar</button></div></div>
+  </form>`;
+  document.body.appendChild(scrim);
+  const f = scrim.querySelector("form"), err = f.querySelector(".err");
+  const close = () => scrim.remove();
+  scrim.onclick = (e) => { if (e.target === scrim) close(); };
+  f.querySelector("[data-x]").onclick = close;
+  const syncRol = () => {
+    const r = $("#u-rol").value;
+    $("#u-niv-f").hidden = r !== "maestro";
+    $("#u-help").textContent = r === "maestro" ? "El maestro pasa asistencia solo en su nivel." : r === "pastor" ? "El pastor pasa asistencia en el nivel 3 y solo puede ver el nivel 2." : r === "admin" ? "El administrador puede todo, también crear usuarios y claves." : "Este usuario es de otra página (células o alabanza). Aquí solo puedes cambiarle el nombre o la clave.";
+  };
+  $("#u-rol").onchange = syncRol; syncRol();
+  if (!isNew && u.usuario !== me.usuario) {
+    const del = f.querySelector(".del");
+    const b = document.createElement("button"); b.type = "button"; b.className = "btn danger"; b.textContent = "Borrar usuario";
+    b.onclick = () => { del.innerHTML = `<div class="inline-confirm"><button type="button" class="btn danger">Sí, borrar</button><button type="button" class="btn">No</button></div>`;
+      const [y, n] = del.querySelectorAll("button");
+      y.onclick = async () => { try { await store.deleteUser(u.usuario); close(); toast("Usuario borrado"); usersView(); } catch (e) { err.textContent = errMsg(e); err.hidden = false; } };
+      n.onclick = () => { del.textContent = ""; del.appendChild(b); }; };
+    del.appendChild(b);
+  }
+  setTimeout(() => $("#u-nombre").focus(), 30);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { usuario: isNew ? normUser($("#u-user").value) : u.usuario, nombre: $("#u-nombre").value.trim(), rol: $("#u-rol").value, nivel: Number($("#u-niv").value) };
+    const clave = $("#u-pass").value;
+    const fail = (m) => { err.textContent = m; err.hidden = false; };
+    if (!body.nombre) return fail("Escribe el nombre de la persona.");
+    if (!USER_RE.test(body.usuario)) return fail("El usuario debe tener de 3 a 30 letras o números, sin espacios ni acentos.");
+    if ((isNew || clave) && clave.length < 8) return fail("La clave debe tener al menos 8 letras o números. Mejor si mezclas letras y números.");
+    if (!isNew && u.usuario === me.usuario && body.rol !== "admin") return fail("No puedes quitarte el acceso de administrador a ti mismo.");
+    const sb = f.querySelector("button[type=submit]"); sb.disabled = true;
+    try { await store.saveUser(body, clave, isNew); close(); toast(isNew ? `Usuario ${body.usuario} creado` : "Usuario guardado"); usersView(); }
+    catch (e2) { sb.disabled = false; fail(errMsg(e2)); }
+  };
 }
 
 const dateRow = (extra = "") => `<div class="daterow"><label for="fecha" class="sub" style="margin:0">Clase del</label><input type="date" id="fecha" value="${state.fecha}" max="${todayISO()}"><span class="dname">${esc(DIAS[new Date(state.fecha + "T12:00").getDay()])}</span>${extra}</div>`;
