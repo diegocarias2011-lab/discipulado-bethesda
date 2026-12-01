@@ -421,11 +421,13 @@ async function usersView() {
   try { users = await store.users(); } catch (e) { app.innerHTML = `<div class="empty"><strong>No se pudo cargar</strong>${esc(errMsg(e))}</div>`; return; }
   app.innerHTML = `<div><button class="btn small" id="back" type="button">‹ Discipulado</button>
       <h2 style="margin-top:10px">Usuarios y claves</h2>
-      <p class="sub">Crea el usuario y la clave de cada maestro del discipulado. Son los mismos usuarios de la página de células.</p></div>
+      <p class="sub">Aquí salen los maestros y el pastor del discipulado. Crea el usuario y la clave de cada maestro.</p></div>
     <button class="btn gold" id="adduser" type="button">+ Nuevo usuario</button>
     <div class="list" id="ulist"></div>`;
   $("#back").onclick = render;
   $("#adduser").onclick = () => userForm(null);
+  users = users.filter((u) => u.rol === "maestro" || u.rol === "pastor");
+  if (!users.length) $("#ulist").innerHTML = `<div class="empty"><strong>Todavía no hay maestros</strong>Crea el primero con “Nuevo usuario”.</div>`;
   users.forEach((u) => {
     const it = document.createElement("div"); it.className = "item";
     it.innerHTML = `<div class="grow"><b>${esc(u.nombre || u.usuario)}</b><small>Usuario: <b>${esc(u.usuario)}</b> · ${esc(rolTxt(u))}</small></div><button class="btn small" type="button">Editar</button>`;
